@@ -1,0 +1,110 @@
+name: Release
+
+# Rehearsal copy: same tag filter, same check script, same release job as the real
+# workflow; the build job is shortened (no browsers or tests) and has an optional pause.
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Show tool versions
+        run: |
+          gh --version
+          git --version
+          node --version
+      - name: Verify tag commit equals the newest main commit
+        run: |
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          node scripts/verify-tag-ancestry.mjs
+      - name: Verify release tag
+        run: node -e 'const manifest=require("./manifest.json"); if (manifest.version !== process.env.GITHUB_REF_NAME) throw new Error(`Tag ${process.env.GITHUB_REF_NAME} does not match manifest ${manifest.version}`)'
+      - name: Rehearsal pause (only when a PAUSE file exists at the tag)
+        run: if [ -f PAUSE ]; then echo "pausing 100 s"; sleep 100; fi
+      - name: Rehearsal build
+        run: |
+          echo "// rehearsal" > main.js
+          echo "/* rehearsal */" > styles.css
+          echo "Rehearsal release $GITHUB_REF_NAME" > release-notes.md
+          sha256sum main.js manifest.json styles.css > SHA256SUMS.txt
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            main.js
+            manifest.json
+            styles.css
+            SHA256SUMS.txt
+            release-notes.md
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+      - name: Verify downloaded assets against SHA256SUMS.txt
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
+            SHA256SUMS.txt
+      - name: Verify the tag is still the newest main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha); then
+            echo "::error::Could not read the newest main commit for release tag commit $GITHUB_SHA."
+            exit 1
+          fi
+          if [[ -z "$main_sha" ]]; then
+            echo "::error::GitHub returned an empty main commit SHA for release tag commit $GITHUB_SHA."
+            exit 1
+          fi
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag points to $GITHUB_SHA, but the newest main commit is $main_sha."
+            exit 1
+          fi
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! draft_ids=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft == true and .tag_name == env.GITHUB_REF_NAME) | .id'); then
+            echo "::error::Could not check for draft releases for tag $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if [[ -n "$draft_ids" ]]; then
+            echo "::error::Delete the leftover draft release for tag $GITHUB_REF_NAME before re-running this workflow."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" main.js manifest.json styles.css SHA256SUMS.txt --draft --verify-tag --title "Knowledge Base Command Center $GITHUB_REF_NAME" --notes-file release-notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false
